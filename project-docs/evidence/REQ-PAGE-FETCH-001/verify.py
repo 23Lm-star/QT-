@@ -176,18 +176,28 @@ class Conn:
             pass
 
 
-def cap_raw(c):
-    return c.ask(pdu(T_CAP), T_CAP_R)
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次取码用唯一 32hex cid
+    # （REQ-TEST-BASELINE-001 批次一/三同型）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
+def cap_raw(c, cid=None):
+    dat = (cid.encode() if cid else b"").ljust(64, b"\0")
+    return c.ask(pdu(T_CAP, dat=dat), T_CAP_R)
 
 
 # REQ-PWD-PLAIN-001：caData[32,64)=UTF-8 明文密码（NUL 补零），服务端内存摘要后加盐存储
 def cap_login(name):
     c = Conn()
-    r = cap_raw(c)
+    cid = next_cid()
+    r = cap_raw(c, cid)
     if r is None:
         raise RuntimeError('验证码响应缺失')
     code = r[2].split(b'\0')[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b'\0',
+    r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid.encode(),
                   dat=f32(name) + PWD.encode()), T_LOGIN_R)
     code = struct.unpack('<i', r[1][:4])[0] if r else -99
     if code != 0:
@@ -198,8 +208,9 @@ def cap_login(name):
 
 def ensure_user(name):
     c = Conn()
-    code = cap_raw(c)[2].split(b'\0')[0]
-    r = c.ask(pdu(T_REG, msg=code + b'\0', dat=f32(name) + PWD.encode()), T_REG_R)
+    cid = next_cid()
+    code = cap_raw(c, cid)[2].split(b'\0')[0]
+    r = c.ask(pdu(T_REG, msg=code + b'\0' + cid.encode(), dat=f32(name) + PWD.encode()), T_REG_R)
     rc = struct.unpack('<i', r[1][:4])[0] if r else -99
     c.close()
     if rc not in (0, -2012):    # 0=注册成功；-2012(账号已存在)=复用
@@ -296,7 +307,24 @@ def main():
         check('U-8 逐页 has_more 最后一页为 0', not expect_more)
 
         # 口径：前 10 个陌生用户置为在线，其余离线；在线标志逐条正确
+        # AUTH-CONNECTION-001 起在线标志权威=Redis online:{user} 键（7/8 按页 MGET 判存），
+        # 库内 online 双写保留——两处都要置位才算"在线"
         qexec("UPDATE user_info SET online=1 WHERE name IN (%s)" % ','.join(['%s'] * 10), STRANGERS[:10])
+
+        def redis_set_online(names, on=True):
+            """最小 RESP 客户端：SET/DEL online:{user}（模拟登录态在 Redis 的权威键）。"""
+            for n in names:
+                s2 = socket.create_connection(('127.0.0.1', 6379), timeout=3)
+                cmd = [b'SET' if on else b'DEL', ('online:' + n).encode(), b'1'] if on \
+                    else [b'DEL', ('online:' + n).encode()]
+                enc = b'*' + str(len(cmd)).encode() + b'\r\n' + b''.join(
+                    b'$' + str(len(x)).encode() + b'\r\n' + x + b'\r\n' for x in cmd)
+                s2.sendall(enc)
+                time.sleep(0.02)
+                s2.recv(64)
+                s2.close()
+
+        redis_set_online(STRANGERS[:10], on=True)
         exp = expected_users()
         r = ca.ask(mkPDU_user_req(0, 0), T_ONLINEUSER_R)      # limit=0 → 旧全量语义
         total0, has_more0, entries0 = parse_users8(r[1], r[2])
@@ -309,6 +337,7 @@ def main():
         check('U-10 离线陌生用户在列', STRANGERS[20] in on_map and on_map[STRANGERS[20]] == pg_online[STRANGERS[20]])
         check('U-11 在线标志与库内一致（前 10 在线，其余离线）',
               all(on_map[n] == pg_online[n] for n in STRANGERS if n in on_map))
+        redis_set_online(STRANGERS[:10], on=False)   # 清理模拟登录态（避免污染后续断言/他套件）
 
         # ---------- 目录一：刷新目录分页 ----------
         print('=== 目录：刷新目录分页 ===')

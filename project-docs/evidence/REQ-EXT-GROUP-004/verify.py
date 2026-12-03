@@ -173,14 +173,23 @@ class Conn:
             pass
 
 
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次登录用唯一 32hex cid
+    # （REQ-TEST-BASELINE-001 批次一/三同型）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
 def cap_login(name):
     c = Conn(name)
-    r = c.ask(pdu(T_CAP), T_CAP_R)
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b'\0')), T_CAP_R)
     code = r[0][2].split(b'\0')[0] if r else b''
-    r = c.ask(pdu(T_LOGIN, msg=code + b'\0',
+    r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid.encode(),
                   dat=f32(name) + hashlib.md5(PWD.encode()).hexdigest().encode()), T_LOGIN_R)
     ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99
-    if ret != 1:
+    if ret != 0:   # PROTO-CODE-001 起登录成功码为 0
         c.close()
         raise RuntimeError(f'login {name} ret={ret}')
     return c

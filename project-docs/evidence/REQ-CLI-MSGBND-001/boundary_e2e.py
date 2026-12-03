@@ -176,7 +176,7 @@ def login(name):
     r = c.ask(pdu(T_LOGIN, msg=code + b'\0',
                   dat=f32(name) + hashlib.md5(PWD.encode()).hexdigest().encode()), T_LOGIN_R)
     ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99
-    if ret != 1:
+    if ret != 0:   # PROTO-CODE-001 起登录成功码为 0
         c.close()
         raise RuntimeError('登录失败 ' + name + ' ret=' + str(ret))
     return c
@@ -188,7 +188,7 @@ def ack_fields(ps):
         return None
     _t, dat, msg = ps[0]
     peer = dat[:32].split(b'\0')[0].decode('utf-8', 'replace')
-    stored = bool(dat[32]) if len(dat) > 32 else None
+    stored = struct.unpack("<i", dat[32:36])[0] == 0 if len(dat) > 32 else None
     body, stamp = read_record(msg)
     return {'peer': peer, 'stored': stored, 'body': body, 'time': stamp}
 

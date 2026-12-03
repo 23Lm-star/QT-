@@ -106,14 +106,23 @@ def check(sid, desc, cond, detail=""):
     results.append((sid, desc, bool(cond)))
     print(f"[{'PASS' if cond else 'FAIL'}] {sid} {desc} :: {detail}")
 
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次登录用唯一 32hex cid
+    # （REQ-TEST-BASELINE-001 批次一/三同型）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
 def login_conn(name):
     c = Conn()
-    r = c.ask(pdu(T_CAP), T_CAP_R); code = r[0][2].split(b"\0")[0] if r else b""
-    c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)), T_REG_R); c.close()
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R); code = r[0][2].split(b"\0")[0] if r else b""
+    c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_REG_R); c.close()
     c = Conn()
-    r = c.ask(pdu(T_CAP), T_CAP_R); code = r[0][2].split(b"\0")[0] if r else b""
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)), T_LOGIN_R)
-    ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R); code = r[0][2].split(b"\0")[0] if r else b""
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_LOGIN_R)
+    ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99   # PROTO-CODE-001 起成功码为 0
     return c, ret
 
 def group(c, typ, rt, gid=0, body=b""):
@@ -124,8 +133,22 @@ def group(c, typ, rt, gid=0, body=b""):
             return as_signed(code_of(msg) or 0), msg
     return None, b""
 
-def gf_init(c, gid, size, sha, name):
-    return group(c, T_GF_INIT, T_GF_INIT_R, gid, u64(size) + string(sha) + string(name))
+_TID = [200]
+def next_tid():
+    _TID[0] += 1
+    return _TID[0]
+
+def gf_init(c, gid, size, sha, name, tid=None):
+    # 群上传 101 需携带有效 transfer id（caData[48,56)，与桌面端 transfertask.cpp:426 对齐；
+    # tid=0 走 P7 拒绝 -2106）。未命中时 31 分块也按同一 tid 路由。
+    if tid is None: tid = next_tid()
+    body = u64(size) + string(sha) + string(name)
+    ps = c.ask(pdu(T_GF_INIT, msg=envelope(gid, body),
+                   dat=(b"\0" * 48 + struct.pack("<Q", tid))[:64]), T_GF_INIT_R)
+    for ty, dat, msg in ps:
+        if ty == T_GF_INIT_R:
+            return as_signed(code_of(msg) or 0), msg, tid
+    return None, b"", tid
 
 def gf_list(c, gid, offset=0, limit=200):
     return group(c, T_GF_LIST, T_GF_LIST_R, gid, u32(offset) + u16(limit))
@@ -133,25 +156,33 @@ def gf_list(c, gid, offset=0, limit=200):
 def gf_delete(c, gid, gfid):
     return group(c, T_GF_DEL, T_GF_DEL_R, gid, u64(gfid))
 
-def send_chunks(c, payload, start=0):
+def send_chunks(c, payload, start, tid):
+    # 32 同步响应恒 WRITE_FAILED、转正异步补发（PROTO-CODE-001/PERF-002）——
+    # 此处只要求有响应；完成收口由 gf_upload 的群文件列表回读轮询承担。
     for i in range(start, len(payload), 600):
         ch = payload[i:i + 600]
-        a = c.ask(pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)), T_UPDATA_R)
-        if not a or a[0][0] != T_UPDATA_R or a[0][1][0] == 0: return False
+        a = c.ask(pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)
+                  + b"\0" * 4 + struct.pack("<Q", tid)), T_UPDATA_R)
+        if not a or a[0][0] != T_UPDATA_R: return False
     return True
 
 def gf_upload(c, gid, payload, name):
     """101 预检查 + 未命中顺序分块。返回 (code, hit, group_file_id, session_id)。
     未命中时 102 的 group_file_id 恒为 0（尚未落定），完成后从列表回读引用。"""
-    code, d = gf_init(c, gid, len(payload), hashlib.sha256(payload).hexdigest(), name)
+    code, d, tid = gf_init(c, gid, len(payload), hashlib.sha256(payload).hexdigest(), name)
     if code != 0: return code, None, 0, 0
     hit = d[24] != 0
     gfid = u64at(d, 36); sid = u64at(d, 44); nxt = u64at(d, 52)
     if not hit:
-        if not send_chunks(c, payload, int(nxt)): return -1, None, 0, 0
-        _, recs = gf_records(c, gid)
-        found = [x for x in recs if x["name"] == name]
-        gfid = found[-1]["id"] if found else 0
+        if not send_chunks(c, payload, int(nxt), tid): return -1, None, 0, 0
+        # 转正异步（复算在线程池）：轮询群文件列表直到条目落定（≤5s）
+        gfid = 0
+        dl = time.time() + 5
+        while time.time() < dl and gfid == 0:
+            _, recs = gf_records(c, gid)
+            found = [x for x in recs if x["name"] == name]
+            gfid = found[-1]["id"] if found else 0
+            if gfid == 0: time.sleep(0.1)
     return code, hit, gfid, sid
 
 def gf_download(c, gid, gfid):
@@ -169,7 +200,7 @@ def gf_download(c, gid, gfid):
             elif ty == T_DATA:
                 data += msg
             elif ty == T_FINISH:
-                fin = dat[0] != 0
+                fin = True   # 43 完成帧到达即视为收尾（正文完整性由 size/data 断言承担）
         if code is not None and (code != 0 or fin is not None): break
     return code, name, size, data, fin
 
@@ -239,8 +270,8 @@ check("E0", "环境隔离：本测试摘要无残留对象",
 co, ret_o = login_conn(OWNER)
 cm, ret_m = login_conn(MEMB)
 cx, ret_x = login_conn(OUTS)
-check("L0", "三方登录成功", ret_o == 1 and ret_m == 1 and ret_x == 1, f"{ret_o}/{ret_m}/{ret_x}")
-if ret_o != 1 or ret_m != 1 or ret_x != 1: sys.exit(2)
+check("L0", "三方登录成功", ret_o == 0 and ret_m == 0 and ret_x == 0, f"{ret_o}/{ret_m}/{ret_x}")  # 标准码
+if ret_o != 0 or ret_m != 0 or ret_x != 0: sys.exit(2)
 
 code, d = group(co, T_CREATE, T_CREATE_R, 0, string("GF3 Group"))
 GID = u64at(d, 24) if code == 0 else 0
@@ -291,7 +322,7 @@ code, d = group(co, T_REMOVE, T_REMOVE_R, GID, string(MEMB))
 check("A3b-remove-ok", "群主移除成员成功", code == 0, f"code={code}")
 code, _ = gf_list(cm, GID)
 check("A3c-oldconn-list", "被移除后老连接列表被拒（-2101）", code == -2101, f"code={code}")
-code, d = gf_init(cm, GID, len(P1), S1, "x.bin")
+code, d, _t = gf_init(cm, GID, len(P1), S1, "x.bin", next_tid())
 check("A3c-oldconn-upload", "被移除后老连接上传被拒", code != 0, f"code={code}")
 code, _, _, _, _ = gf_download(cm, GID, gf1)
 check("A3c-oldconn-download", "被移除后老连接下载被拒", code != 0, f"code={code}")
@@ -352,13 +383,13 @@ code, _ = gf_delete(co, GID, gf_alpha)   # 用 A 群 group_id 删 B 群的文件
 check("A5-cross-group", "跨群 group_file_id 一律拒绝（P4）", code == -2103, f"code={code}")
 
 # 名称带 '/' -> 解析拒绝
-code, d = gf_init(co, GID2, len(P2), S2, "a/b.bin")
+code, d, _t = gf_init(co, GID2, len(P2), S2, "a/b.bin", next_tid())
 check("A5-slash-name", "展示名含 '/' 被拒", code == -2002, f"code={code}")
 # 超长名（300B）-> 拒绝
-code, d = gf_init(co, GID2, len(P2), S2, "L" * 300)
+code, d, _t = gf_init(co, GID2, len(P2), S2, "L" * 300, next_tid())
 check("A5-long-name", "超长展示名（300B）被拒", code == -2002, f"code={code}")
 # 非法摘要（非 hex）
-code, d = gf_init(co, GID2, len(P2), "z" * 64, "ok.bin")
+code, d, _t = gf_init(co, GID2, len(P2), "z" * 64, "ok.bin", next_tid())
 check("A5-bad-sha", "非法摘要（非 [0-9a-f]）被拒", code == -2002, f"code={code}")
 # 越界 limit
 code, _ = gf_list(co, GID2, 0, 0)

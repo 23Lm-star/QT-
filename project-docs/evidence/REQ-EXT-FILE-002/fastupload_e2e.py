@@ -32,7 +32,8 @@ DIST = os.path.join(REPO, "dist")
 EXE = os.path.join(DIST, "Server.exe")
 sys.path.insert(0, os.path.join(REPO, "project-docs", "evidence", "_harness"))
 import server_ctl
-_SRV = server_ctl.ServerCtl(EXE, DIST, HOST, PORT)
+_SRV = server_ctl.ServerCtl(EXE, DIST, HOST, PORT,
+                            log_path=os.path.join(REPO, "build", "fu2server.log"))
 SBX = os.path.join(DIST, "filesys")
 
 # 测试载荷与摘要（集中定义：环境清理与断言共用，保证可重放隔离）
@@ -41,7 +42,7 @@ P2 = b"FASTUPLOAD-A2-OTHER-CONTENT-" * 30
 P3 = b"FASTUPLOAD-A3-BAD-SHA-" * 40
 POTHER = b"FASTUPLOAD-A3-XXX-SHA-" * 40     # 与 P3 等长不同内容：声明其 sha、上传 P3
 P4 = b"FASTUPLOAD-A4-CONCURRENT-" * 60
-P5 = b"FASTUPLOAD-A5-RESUME-" * 80
+P5 = b"FASTUPLOAD-A5-RESUME-" * 160   # 3520B：跨过 1MiB 节流阈值的规模，保证断点可落库（见 A5 段注释）
 S1, S2, S3 = (hashlib.sha256(p).hexdigest() for p in (P1, P2, P3))
 SOTHER, S4, S5 = (hashlib.sha256(p).hexdigest() for p in (POTHER, P4, P5))
 TEST_SHAS = ",".join("'%s'" % s for s in (S1, S2, S3, SOTHER, S4, S5))
@@ -59,13 +60,15 @@ def fastcheck_pkt(sha_hex, name, dirpath, reqid, size):
     return pdu(T_FAST, msg=sb + nb + db + rb, dat=dat)
 
 def parse_fast(dat, msg):
-    return dict(ret=dat[0] != 0, hit=dat[1] != 0,
-                version=struct.unpack("<I", dat[2:6])[0],
-                fileId=struct.unpack("<q", dat[8:16])[0],
-                sessionId=struct.unpack("<q", dat[16:24])[0],
-                nextOffset=struct.unpack("<q", dat[24:32])[0],
-                nameLen=struct.unpack("<I", dat[32:36])[0],
-                name=msg[:struct.unpack("<I", dat[32:36])[0]].decode())
+    # 98 响应现行布局（PROTO-CODE-001）：[0,4)=标准码、[4]=hit、[8,12)=version、
+    # [16,24)=fileId、[24,32)=sessionId、[32,40)=miss 续传起点、[40,44)=最终名长（名字在 caMsg）
+    return dict(ret=struct.unpack("<i", dat[0:4])[0] == 0, hit=dat[4] != 0,
+                version=struct.unpack("<I", dat[8:12])[0],
+                fileId=struct.unpack("<q", dat[16:24])[0],
+                sessionId=struct.unpack("<q", dat[24:32])[0],
+                nextOffset=struct.unpack("<q", dat[32:40])[0],
+                nameLen=struct.unpack("<I", dat[40:44])[0],
+                name=msg[:struct.unpack("<I", dat[40:44])[0]].decode())
 
 class Conn:
     def __init__(s):
@@ -115,33 +118,65 @@ def check(sid, desc, cond, detail=""):
     print(f"[{'PASS' if cond else 'FAIL'}] {sid} {desc} :: {detail}")
 
 def login_conn(name):
+    from proto_shim import next_cid
     c = Conn()
-    r = c.ask(pdu(T_CAP))
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")))
     code = r[0][2].split(b"\0")[0]
-    c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)))
+    c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)))
     c.close()
     c = Conn()
-    r = c.ask(pdu(T_CAP)); code = r[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)))
-    ret = struct.unpack("<i", r[0][1][:4])[0]
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); code = r[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)))
+    ret = struct.unpack("<i", r[0][1][:4])[0]   # PROTO-CODE-001 起登录成功码为 0
     return c, ret
 
 def fast(c, sha_hex, name, dirpath, reqid, size, n=1):
     return c.ask(fastcheck_pkt(sha_hex, name, dirpath, reqid, size), n=n)
 
-def send_chunks(c, payload):
-    """顺序 600B 分块；返回是否全部 ACK 成功。"""
+_TID = [100]
+
+def up_adopt(c, dirpath, name, size, tid):
+    """97 未命中后的 29 采纳（沿用 97 登记的暂存会话）；返回 30 是否成功（标准码 0）。"""
+    from proto_shim import code_of
+    got = c.ask(pdu(T_UPINIT, msg=dirpath.encode(),
+                    dat=f32(name) + struct.pack("<q", size) + struct.pack("<I", MAGIC)
+                        + b"\0" * 4 + struct.pack("<Q", tid)))
+    r30 = next((p for p in got if p[0] == T_UPINIT_R), None)
+    return r30 is not None and code_of(r30) == 0
+
+def send_chunks(c, payload, tid):
+    """顺序 600B 分块（tid 路由到 29 采纳的槽位）；32 同步响应恒 WRITE_FAILED、
+    转正异步补发——此处只要求有响应，完成收口由调用方的条目落库断言/轮询承担
+    （REQ-TEST-BASELINE-001 批次一同型）。"""
     for i in range(0, len(payload), 600):
         ch = payload[i:i + 600]
-        pkt = pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC))
+        pkt = pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)
+                  + b"\0" * 4 + struct.pack("<Q", tid))
         c.sent_chunks += 1
         a = c.ask(pkt)
-        if not a or a[0][0] != T_UPDATA_R or a[0][1][0] == 0: return False
+        if not a or a[0][0] != T_UPDATA_R: return False
     return True
 
+def wait_entry(owner, name, timeout=6):
+    dl = time.time() + timeout
+    while time.time() < dl:
+        if sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{owner}' "
+               f"AND display_name='{name}' AND status='active'") == "1":
+            return True
+        time.sleep(0.1)
+    return False
+
 def upload_full(c, payload, name, dirpath, reqid):
-    """未命中后的完整顺序上传（分块 + 收齐转正）。"""
-    return send_chunks(c, payload)
+    """97 未命中后的完整上传：29 采纳 → tid 分块 → 异步转正轮询收口。"""
+    _TID[0] += 1
+    ok = up_adopt(c, dirpath, name, len(payload), _TID[0])
+    if not ok:
+        return False
+    ok = send_chunks(c, payload, _TID[0])
+    owner = dirpath.split("/")[2]   # './filesys/<owner>[/子目录]' 取第 3 段
+    return ok and wait_entry(owner, name)
 
 def entry_names(c, dirpath):
     """发 FLUSHFILE，读取直到出现类型匹配的响应（其余残余包丢弃，避免错位解析）。"""
@@ -225,11 +260,11 @@ for u in (A, B, R1, R2):
 check("E1", "夹具：测试账号服务端用户根存在", E1 and all(
     os.path.isdir(os.path.join(SBX, u)) for u in (A, B, R1, R2)), "")
 ca, ret = login_conn(A)
-check("L0", f"{A} 登录成功", ret == 1, f"ret={ret}")
-if ret != 1: sys.exit(2)
+check("L0", f"{A} 登录成功", ret == 0, f"ret={ret}")  # PROTO-CODE-001 起成功码为 0
+if ret != 0: sys.exit(2)
 cb, retb = login_conn(B)
-check("L0b", f"{B} 登录成功", retb == 1, f"ret={retb}")
-if retb != 1: sys.exit(2)
+check("L0b", f"{B} 登录成功", retb == 0, f"ret={retb}")
+if retb != 0: sys.exit(2)
 DIR = f"./filesys/{A}/fu2d"
 # 注意：MKDIR 不幂等（目录已存在时响应 ret=0），故夹具判据取"目录存在"，不取响应字节
 ca.ask(pdu(T_MKDIR, msg=f"./filesys/{A}".encode(), dat=f32("fu2d")))
@@ -293,10 +328,17 @@ parts_before = set(os.listdir(staging)) if os.path.isdir(staging) else set()
 r = fast(ca, SOTHER, "bad.bin", DIR, "req-a3-0002", len(P3))
 f4 = parse_fast(r[0][1], r[0][2]) if r else None
 check("A3-mismatch-miss", "摘要/内容不符先按未命中登记", f4 and f4["ret"] and not f4["hit"], str(f4))
+# 新口径（REQ-RESUME-AUDIT-001 后）：97 仅登记会话行，.part 由 29 采纳/首块写入时建立
+ok_adopt3 = up_adopt(ca, DIR, "bad.bin", len(P3), 303)
 parts_mid = set(os.listdir(staging)) if os.path.isdir(staging) else set()
-check("A3-staging-created", "未命中即建暂存实体（.part）",
-      len(parts_mid - parts_before) == 1, f"new={sorted(parts_mid - parts_before)}")
-upload_full(ca, P3, "bad.bin", DIR, "req-a3-0002")
+check("A3-staging-created", "29 采纳后建暂存实体（.part）",
+      ok_adopt3 and len(parts_mid - parts_before) == 1, f"adopt={ok_adopt3} new={sorted(parts_mid - parts_before)}")
+ok3 = send_chunks(ca, P3, 303)
+for _ in range(50):   # 复算异步：轮询会话置 failed（hash 对照不符）后再做清理断言
+    if sql(f"SELECT status FROM upload_session WHERE owner_name='{A}' "
+           f"AND client_request_id='req-a3-0002'") == "failed":
+        break
+    time.sleep(0.1)
 parts_after = set(os.listdir(staging)) if os.path.isdir(staging) else set()
 check("A3-no-entry", "复算不符 -> 不建条目", sql(
     f"SELECT COUNT(*) FROM user_file WHERE owner_name='{A}' AND display_name='bad.bin'") == "0", "")
@@ -327,7 +369,7 @@ check("A3-cross-user", "跨用户目录一律拒绝", f5 and not f5["ret"], str(
 raw = Conn()
 r = raw.ask(fastcheck_pkt(S1, "unauth.bin", DIR, "req-a3-0004", len(P1)))
 check("A3-unauth", "未认证连接 FASTCHECK 收到类型正确的失败响应（分派登记生效）",
-      bool(r) and r[0][0] == T_FAST_R and r[0][1][0] == 0, f"type={r[0][0] if r else 'NORESP'}")
+      bool(r) and r[0][0] == T_FAST_R and struct.unpack("<i", r[0][1][:4])[0] != 0, f"code={struct.unpack(chr(60)+chr(105), r[0][1][:4]) if r else 'NR'}")  # 标准码：拒绝=非 0
 raw.close()
 
 # ---------- 验收4：并发相同文件单物理对象 ----------
@@ -339,7 +381,7 @@ def race(user, name, reqid, out, idx):
     c = None
     try:
         c, ret = login_conn(user)
-        if ret != 1:
+        if ret != 0:
             out[idx] = "LOGIN-FAIL"; return
         rd = f"./filesys/{user}/rc"
         RACE_DIR[user] = rd
@@ -350,7 +392,13 @@ def race(user, name, reqid, out, idx):
         f = parse_fast(a[0][1], a[0][2])
         out[idx] = "hit" if f["hit"] else "miss"
         if not f["hit"]:
-            out[idx] += "+ok" if send_chunks(c, P4) else "+chunkfail"
+            _TID[0] += 1
+            tid = _TID[0]   # 并发线程各自捕获 tid：两次读 _TID[0] 会被另一线程的自增错位
+            if not up_adopt(c, rd, name, len(P4), tid):
+                out[idx] += "+adoptfail"; return
+            if not send_chunks(c, P4, tid):
+                out[idx] += "+chunkfail"; return
+            out[idx] += "+ok" if wait_entry(user, name, timeout=10) else "+entrywait"
     except Exception as e:
         out[idx] = f"EXC:{type(e).__name__}"
     finally:
@@ -361,6 +409,11 @@ ts = [threading.Thread(target=race, args=(R1, "c4a.bin", "req-a4-0001", out, 0))
       threading.Thread(target=race, args=(R2, "c4b.bin", "req-a4-0002", out, 1))]
 for t in ts: t.start()
 for t in ts: t.join()
+for _ in range(50):   # 转正异步：轮询两路条目落库 ≤5s 再做 DB 断言
+    if sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name IN ('{R1}','{R2}') AND status='active' "
+           f"AND display_name IN ('c4a.bin','c4b.bin')") == "2":
+        break
+    time.sleep(0.1)
 check("A4-both-ok", "两路并发均成功（未命中路径各含 hit+ok）",
       all(o.startswith("miss+ok") or o.startswith("hit") for o in out), f"paths={out}")
 check("A4-one-object", "并发后同内容仅一个物理对象",
@@ -377,23 +430,38 @@ r = fast(ca, S5, "resume.bin", DIR, "req-a5-0001", len(P5))
 f6 = parse_fast(r[0][1], r[0][2]) if r else None
 check("A5-setup", "预检查未命中并登记会话", f6 and f6["ret"] and not f6["hit"] and f6["sessionId"] > 0, str(f6))
 half = (len(P5) // 1200) * 600           # 保证半程在分块边界
-ca.ask(pdu(T_UPDATA, msg=P5[:600], dat=struct.pack("<q", 0) + b"\0" * 32 + struct.pack("<I", MAGIC)))
+ok5 = up_adopt(ca, DIR, "resume.bin", len(P5), 5001)   # 97 未命中 → 29 采纳暂存会话
+# 进度落库节流（S9/D6：≥1MiB 或距上次落库 ≥2s 才写 confirmed_offset）——只在写完成事件里触发。
+# 要让断点可续传：首块后停 ≥2s，再发一块（该块的写完成事件会把 confirmed 落库），轮询到 half 再断连。
+ca.ask(pdu(T_UPDATA, msg=P5[:600], dat=struct.pack("<q", 0) + b"\0" * 32 + struct.pack("<I", MAGIC)
+          + b"\0" * 4 + struct.pack("<Q", 5001)))
+time.sleep(2.2)
 for i in range(600, half, 600):
-    ca.ask(pdu(T_UPDATA, msg=P5[i:i + 600], dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)))
+    ca.ask(pdu(T_UPDATA, msg=P5[i:i + 600], dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)
+              + b"\0" * 4 + struct.pack("<Q", 5001)))
+for _ in range(50):   # 确认偏移异步落库：轮询到 half 再断连，避免在途写被截断
+    cur = sql(f"SELECT confirmed_offset FROM upload_session WHERE owner_name='{A}' "
+              f"AND display_name='resume.bin' ORDER BY session_id DESC LIMIT 1")
+    if cur == str(half):
+        break
+    time.sleep(0.1)
 ca.close()
 
-cc = Conn()
-r = cc.ask(pdu(T_CAP)); code = r[0][2].split(b"\0")[0]
-cc.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(A)))
+cc, _retc = login_conn(A)   # 恢复连接：走统一 shim（唯一 cid，规避验证码冷却/过期串扰）
 r = fast(cc, S5, "resume.bin", DIR, "req-a5-0001", len(P5))
 f7 = parse_fast(r[0][1], r[0][2]) if r else None
 check("A5-resume-offset", "重发同请求键 -> 同会话 + nextOffset=已确认偏移",
       f7 and f7["ret"] and not f7["hit"] and f7["sessionId"] == f6["sessionId"]
       and f7["nextOffset"] == half, str(f7))
-ok = True
-for i in range(half, len(P5), 600):
-    a = cc.ask(pdu(T_UPDATA, msg=P5[i:i + 600], dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)))
-    if not a or a[0][1][0] == 0: ok = False; break
+ok = up_adopt(cc, DIR, "resume.bin", len(P5), 5002)   # 续传：再次 29 采纳同一暂存会话
+if ok:
+    for i in range(half, len(P5), 600):
+        a = cc.ask(pdu(T_UPDATA, msg=P5[i:i + 600], dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)
+                  + b"\0" * 4 + struct.pack("<Q", 5002)))
+for _ in range(50):   # 转正异步，轮询条目落库 ≤5s
+    if sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{A}' AND status='active' AND display_name='resume.bin'") == "1":
+        break
+    time.sleep(0.1)
 check("A5-resume-finish", "从 nextOffset 续传至完成", ok and sql(
     f"SELECT COUNT(*) FROM user_file WHERE owner_name='{A}' AND status='active' AND display_name='resume.bin'") == "1", "")
 r = fast(cc, S5, "resume.bin", DIR, "req-a5-0001", len(P5))

@@ -108,8 +108,17 @@ def unpack(buf):
     return out, buf
 
 
-def cap_raw(c):
-    r = c.ask(pdu(T_CAP), T_CAP_R)
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次取码用唯一 32hex cid
+    # （REQ-TEST-BASELINE-001 批次一/三同型）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
+def cap_raw(c, cid=None):
+    dat = (cid.encode() if cid else b"").ljust(64, b"\0")
+    r = c.ask(pdu(T_CAP, dat=dat), T_CAP_R)
     if r is None:
         raise RuntimeError('验证码响应缺失')
     return r
@@ -117,8 +126,9 @@ def cap_raw(c):
 
 def cap_login(name):
     c = TlsConn()
-    code = cap_raw(c)[2].split(b'\0')[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b'\0', dat=f32(name) + PWD.encode()), T_LOGIN_R)
+    cid = next_cid()
+    code = cap_raw(c, cid)[2].split(b'\0')[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid.encode(), dat=f32(name) + PWD.encode()), T_LOGIN_R)
     code = struct.unpack('<i', r[1][:4])[0] if r else -99
     if code != 0:
         c.close()
@@ -128,8 +138,9 @@ def cap_login(name):
 
 def ensure_user(name):
     c = TlsConn()
-    code = cap_raw(c)[2].split(b'\0')[0]
-    r = c.ask(pdu(T_REG, msg=code + b'\0', dat=f32(name) + PWD.encode()), T_REG_R)
+    cid = next_cid()
+    code = cap_raw(c, cid)[2].split(b'\0')[0]
+    r = c.ask(pdu(T_REG, msg=code + b'\0' + cid.encode(), dat=f32(name) + PWD.encode()), T_REG_R)
     rc = struct.unpack('<i', r[1][:4])[0] if r else -99
     c.close()
     if rc not in (0, -2012):    # 0=注册成功；-2012(账号已存在)=复用

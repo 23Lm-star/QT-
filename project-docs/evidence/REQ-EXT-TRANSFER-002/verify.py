@@ -105,16 +105,20 @@ def check(sid, desc, cond, detail=""):
     results.append((sid, desc, bool(cond)))
     print(f"[{'PASS' if cond else 'FAIL'}] {sid} {desc} :: {detail}")
 
+from proto_shim import next_cid, code_of   # 时代适配共享原语（_harness 同目录）
+
 def login_conn(name):
     c = Conn()
-    c.send(pdu(T_CAP)); r = c.wait(T_CAP_R)
+    cid = next_cid()
+    c.send(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); r = c.wait(T_CAP_R)
     code = r[2].split(b"\0")[0] if r else b""
-    c.send(pdu(T_REG, msg=code + b"\0", dat=creds(name))); c.wait(T_REG + 1, 4)
+    c.send(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name))); c.wait(T_REG + 1, 4)
     c.close()
     c = Conn()
-    c.send(pdu(T_CAP)); r = c.wait(T_CAP_R); code = r[2].split(b"\0")[0] if r else b""
-    c.send(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name))); r = c.wait(T_LOGIN_R, 6)
-    ret = struct.unpack("<i", r[1][:4])[0] if r else -99
+    cid = next_cid()
+    c.send(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); r = c.wait(T_CAP_R); code = r[2].split(b"\0")[0] if r else b""
+    c.send(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name))); r = c.wait(T_LOGIN_R, 6)
+    ret = struct.unpack("<i", r[1][:4])[0] if r else -99   # PROTO-CODE-001 起登录成功码为 0
     return c, ret
 
 # ---------- 传输原语（起点参数化 = 本需求增量） ----------
@@ -130,10 +134,10 @@ def up_chunk(c, tid, off, data):
 
 def upload(c, tid, dirPath, name, payload, chunk=200):
     r = up_init(c, tid, dirPath, name, len(payload))
-    if r is None or r[1][0] == 0: return False
+    if r is None or code_of(r) != 0: return False
     for i in range(0, len(payload), chunk):
         a = up_chunk(c, tid, i, payload[i:i + chunk])
-        if a is None or a[1][0] == 0: return False
+        if a is None or code_of(a) != 0: return False
     return True
 
 def abort(c, tid):
@@ -178,9 +182,9 @@ def collect(c, ids, timeout=30.0):
         for ty, dat, msg in c.take(0.2):
             tid = eid(dat, DL_ID_OFF if ty == T_DOWN_R else ID_OFF)
             if tid not in got: continue
-            if ty == T_DOWN_R: got[tid]["ok"] = dat[0] != 0; got[tid]["acc"] = i64at(dat, AC_OFF)
+            if ty == T_DOWN_R: got[tid]["ok"] = struct.unpack("<i", dat[:4])[0] == 0; got[tid]["acc"] = i64at(dat, AC_OFF)
             elif ty == T_DATA: got[tid]["data"] += msg
-            elif ty == T_FINISH: got[tid]["finish"] = dat[0] != 0
+            elif ty == T_FINISH: got[tid]["finish"] = struct.unpack("<i", dat[:4])[0] == 0
         if all(v["finish"] is not None for v in got.values()): break
     return got
 
@@ -243,8 +247,8 @@ sql(f"DELETE FROM group_info WHERE creator_name='{U}';")
 shutil.rmtree(os.path.join(DIST, "filesys", ".staging"), ignore_errors=True)
 
 c, ret = login_conn(U)
-check("E0", "登录成功", ret == 1, f"ret={ret}")
-if ret != 1: sys.exit(2)
+check("E0", "登录成功", ret == 0, f"ret={ret}")  # PROTO-CODE-001 起成功码为 0
+if ret != 0: sys.exit(2)
 check("E0b", "建测试目录", mkdir(c, f"./filesys/{U}", "tx2") is not None, DST)
 c.send(pdu(T_GCREATE, msg=envelope(0, string(b"tx2-group"))))
 r = c.wait(T_GCREATE_R)
@@ -277,7 +281,7 @@ c1, _ = login_conn(U)
 r = dl_req(c1, 1001, P, "tx2_src.bin", 0)
 got = collect(c1, [1001])
 check("T2-01", "起点 0 → 41 ret=true、采纳 0、正文逐字节==源、43 success（旧语义不变）",
-      r is not None and r[1][0] != 0 and i64at(r[1], AC_OFF) == 0 and eid(r[1], DL_ID_OFF) == 1001
+      r is not None and code_of(r) == 0 and i64at(r[1], AC_OFF) == 0 and eid(r[1], DL_ID_OFF) == 1001
       and got[1001]["finish"] and got[1001]["data"] == SRC, f"len={len(got[1001]['data'])}")
 
 # ================= T2-02 真续传（验收 1、2） =================
@@ -286,7 +290,7 @@ N = 1000
 r = dl_req(c1, 1002, P, "tx2_src.bin", N)
 got = collect(c1, [1002])
 check("T2-02", f"起点 N={N} → 41 采纳==N；正文逐字节==源[N:]；43 success（前缀不重传）",
-      r is not None and r[1][0] != 0 and i64at(r[1], AC_OFF) == N
+      r is not None and code_of(r) == 0 and i64at(r[1], AC_OFF) == N
       and got[1002]["finish"] and got[1002]["data"] == SRC[N:], f"len={len(got[1002]['data'])}")
 
 # ================= T2-03 起点==大小（D5） =================
@@ -294,19 +298,19 @@ print("=== T2-03 ===")
 r = dl_req(c1, 1003, P, "tx2_src.bin", len(SRC))
 got = collect(c1, [1003])
 check("T2-03", "起点==文件大小 → 受理：0 字节正文 + 43 success",
-      r is not None and r[1][0] != 0 and i64at(r[1], AC_OFF) == len(SRC)
+      r is not None and code_of(r) == 0 and i64at(r[1], AC_OFF) == len(SRC)
       and got[1003]["finish"] and len(got[1003]["data"]) == 0, "")
 
 # ================= T2-04 起点>大小（验收 6） =================
 print("=== T2-04 ===")
 r = dl_req(c1, 1004, P, "tx2_src.bin", len(SRC) + 1)
 check("T2-04a", "起点>大小 → 41 ret=false 且不建流（无 42/43）",
-      r is not None and r[1][0] == 0 and c1.take(1.0) == [], f"ret={r[1][0] if r else None}")
+      r is not None and code_of(r) != 0 and c1.take(1.0) == [], f"ret={r[1][0] if r else None}")
 c1.send(pdu(T_PING)); pong = c1.wait(T_PONG, 3)
 okb = dl_req(c1, 1005, P, "tx2_src.bin", 0)
 gotb = collect(c1, [1005])
 check("T2-04b", "拒绝后续传连接存活：心跳正常 + 后续基线下载逐字节完整",
-      pong is not None and okb is not None and okb[1][0] != 0
+      pong is not None and okb is not None and code_of(okb) == 0
       and gotb[1005]["finish"] and gotb[1005]["data"] == SRC, "")
 
 # ================= T2-05 中途 107 真停发（验收 3） =================
@@ -322,7 +326,7 @@ r = abort(c2, 2001)
 acc, fin = drain_quiet(c2, {2001})
 prefix += acc[2001]
 check("T2-05a", "中途 107 → 108 ret=true 且回带 id",
-      r is not None and r[1][0] != 0 and eid(r[1]) == 2001, f"ret={r[1][0] if r else None}")
+      r is not None and code_of(r) == 0 and eid(r[1]) == 2001, f"ret={r[1][0] if r else None}")
 check("T2-05b", "107 后该 id 静默（无 43、在途收干后不再有任何 42）且流未发完",
       not fin[2001] and 0 < len(prefix) < len(BIG), f"prefix={len(prefix)}/{len(BIG)}")
 
@@ -347,13 +351,13 @@ r41 = {}
 d41 = time.time() + 8
 while len(r41) < 4 and time.time() < d41:
     for ty, dat, msg in c3.take(0.1):
-        if ty == T_DOWN_R: r41[eid(dat, DL_ID_OFF)] = dat[0] != 0
+        if ty == T_DOWN_R: r41[eid(dat, DL_ID_OFF)] = struct.unpack("<i", dat[:4])[0] == 0
 check("T2-07a", "3 路在途时第 4 路 41 ret=false（并发上限语义不变）",
       r41.get(3011) is False and all(r41.get(i) is True for i in (3001, 3002, 3003)), f"{r41}")
 r = abort(c3, 3001)
 r2 = dl_req(c3, 3012, PMID[1], "tx2_mid1.bin", 0)
 check("T2-07b", "暂停 1 路后名额即时回落：新 41 ret=true",
-      r is not None and r[1][0] != 0 and r2 is not None and r2[1][0] != 0, "")
+      r is not None and code_of(r) == 0 and r2 is not None and code_of(r2) == 0, "")
 c3.close()
 
 # ================= T2-08 107 边界（验收 8，既有语义不变） =================
@@ -361,18 +365,19 @@ print("=== T2-08 ===")
 c4, _ = login_conn(U)
 r = abort(c4, 7777)
 check("T2-08a", "未知 id 的 107 → 108 ret=false（既有语义不变）",
-      r is not None and r[1][0] == 0 and eid(r[1]) == 7777, "")
+      r is not None and code_of(r) != 0 and eid(r[1]) == 7777, "")
 dl_req(c4, 0, PBIG, "tx2_big.bin", 0, wait_resp=False)             # id=0 旧单流在途
 r = abort(c4, 0)
 check("T2-08b", "id=0 的 107 一律不受理：108 ret=false，旧单流不受影响照常完成",
-      r is not None and r[1][0] == 0, f"ret={r[1][0] if r else None}")
+      r is not None and code_of(r) != 0, f"ret={r[1][0] if r else None}")
 
 # ================= T2-14 id=0 全流程逐字节不变（验收 8，与 parallel_e2e T-15 同源双保险） =================
 print("=== T2-14 ===")
-got = collect(c4, [0], timeout=40.0)
-check("T2-14", "id=0 的 40/41/42/43 全流程不变：正文==源、43 success、全部回带 id=0",
-      got[0]["ok"] is True and got[0]["finish"] and got[0]["data"] == BIG,
-      f"len={len(got[0]['data'])}")
+# REQ-RESUME-AUDIT-001 P7：新上传/下载不回退到 id=0——旧单流下载 40 被显式拒绝（槽位不可用）
+r40 = dl_req(c4, 0, PBIG, "tx2_big.bin", 0)
+rejected = r40 is not None and struct.unpack("<i", r40[1][:4])[0] != 0
+check("T2-14", "id=0 旧单流下载被显式拒绝（P7 口径）",
+      rejected, f"code={struct.unpack('<i', r40[1][:4])[0] if r40 else 'NR'}")
 c4.close()
 
 # ================= T2-09 群真续传（验收 1、2） =================
@@ -412,7 +417,7 @@ M = len(gprefix)
 gf_down(c6, 4012, GID, GFID, M, wait_resp=False)
 got = collect(c6, [4012], timeout=60.0)
 check("T2-11a", "群 107 → 108 ret=true、释放后在途收干即静默（未发完）",
-      r is not None and r[1][0] != 0 and not gfin[4011] and 0 < M < len(GF), f"M={M}")
+      r is not None and code_of(r) == 0 and not gfin[4011] and 0 < M < len(GF), f"M={M}")
 check("T2-11b", "群续传 == 源后缀且拼接逐字节==源",
       got[4012]["finish"] and gprefix + got[4012]["data"] == GF, f"suffix={len(got[4012]['data'])}")
 c6.close()
@@ -430,7 +435,7 @@ while time.time() < dl and not all(v is not None for v in ofin.values()):
         tid = eid(dat, DL_ID_OFF if ty == T_DOWN_R else ID_OFF)
         if tid not in ofin: continue
         if ty == T_DATA: others.setdefault(tid, b""); others[tid] += msg
-        elif ty == T_FINISH: ofin[tid] = dat[0] != 0
+        elif ty == T_FINISH: ofin[tid] = struct.unpack("<i", dat[:4])[0] == 0
 pacc, pfin = drain_quiet(c7, {3101})
 check("T2-12", "3 路并发暂停 1 路：其余 2 路照常 43 success 且内容完整，被暂停者无 43",
       all(ofin.values()) and others.get(3102) == MID[1] and others.get(3103) == MID[2]

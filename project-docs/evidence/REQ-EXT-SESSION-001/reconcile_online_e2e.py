@@ -126,19 +126,29 @@ def exec_sql(sql, args=()):
         return cur.execute(sql, args)
 
 
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次登录/注册用唯一 32hex cid
+    # （同时满足 clientId 的 32hex 规范，16 字节二进制/空串走 connId 兜底会有跨运行串扰）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
 def register(name):
     c = Conn()
-    code = c.ask(pdu(T_CAP), T_CAP_R)[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)), T_REG_R)
-    ok = struct.unpack("<?", r[0][1][:1])[0] if r else None
+    cid = next_cid()
+    code = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R)[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_REG_R)
+    ok = struct.unpack("<i", r[0][1][:4])[0] == 0 if r else None   # PROTO-CODE-001 标准码
     c.close()
     return ok
 
 
 def login(name):
     c = Conn()
-    code = c.ask(pdu(T_CAP), T_CAP_R)[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)), T_LOGIN_R)
+    cid = next_cid()
+    code = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R)[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_LOGIN_R)
     ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99
     return c, ret
 
@@ -149,11 +159,17 @@ def online(name):
 
 
 def online_list(c):
+    """7/8 新布局（PAGE-FETCH-001/002）：caMsg 每条 33B=名字[32]+online(u8)，
+    含离线、排除自己与双向好友——返回 {名字: 是否在线} 映射。"""
     r = c.ask(pdu(T_ONLINE), T_ONLINE_R)
     if not r:
-        return []
+        return {}
     payload = r[0][2]
-    return [payload[i:i + 32].split(b"\0")[0].decode() for i in range(0, len(payload) - 31, 32)]
+    out = {}
+    for i in range(len(payload) // 33):
+        e = payload[i * 33:i * 33 + 33]
+        out[e[:32].split(b"\0")[0].decode()] = e[32] != 0
+    return out
 
 
 # ---------------- 环境 ----------------
@@ -175,7 +191,7 @@ try:
     # ---------- A. 正常路径基线：对账不能把"在线/离线"功能一起砍掉 ----------
     print("=== A 正常路径基线 ===")
     c1, ret1 = login(U1)
-    check("A2 登录成功且 online 置 1", ret1 == 1 and online(U1) == 1, "ret=%s online=%s" % (ret1, online(U1)))
+    check("A2 登录成功且 online 置 1", ret1 == 0 and online(U1) == 1, "ret=%s online=%s" % (ret1, online(U1)))
     c1.close()
     time.sleep(1.0)
     check("A3 正常断开后 handleOffLine 把 online 归零", online(U1) == 0, online(U1))
@@ -198,16 +214,17 @@ try:
     check("B4 【核心】重启后遗留在线态被对账归零",
           online(U1) == 0 and online(U2) == 0, (online(U1), online(U2)))
 
-    # 在线列表（7/8）会排除"自己"，所以只用 U2 的连接观察 U1 的在/不在
+    # 在线列表（7/8）会排除"自己"，所以只用 U2 的连接观察 U1 的在/不在；
+    # 新布局含离线（PAGE-FETCH-001）——"不含幽灵"改判 online 标志为 0/缺名
     c2, ret2 = login(U2)
     names = online_list(c2)
-    check("B5a 重启后在线列表不含幽灵 U1",
-          ret2 == 1 and U1 not in names, names)
+    check("B5a 重启后在线列表不含幽灵 U1（在线标志为 0 或不在列表）",
+          ret2 == 0 and not names.get(U1, False), names)
 
     ca, ra = login(U1)
     names2 = online_list(c2)
-    check("B5b U1 真实登录后同一列表立刻含 U1（证明列表功能正常，不是恒空）",
-          ra == 1 and U1 in names2, names2)
+    check("B5b U1 真实登录后同一列表立刻含 U1 且在线（证明列表功能正常，不是恒空）",
+          ra == 0 and names2.get(U1) is True, names2)
     ca.close()
     c2.close()
     time.sleep(1.0)
@@ -225,13 +242,13 @@ try:
 
     # 不误伤真实会话
     cb, rb = login(U2)
-    check("B7 重启后真实登录照常置 1（对账不误伤活连接）", rb == 1 and online(U2) == 1,
+    check("B7 重启后真实登录照常置 1（对账不误伤活连接）", rb == 0 and online(U2) == 1,
           (rb, online(U2)))
     cc, rc = login(U1)
     cc.close()          # 断开 U1，U2 保持在线的 cb 不动
     time.sleep(1.0)
     check("B8 其中一个断开只归零自己，另一在线者不受影响",
-          rc == 1 and online(U1) == 0 and online(U2) == 1,
+          rc == 0 and online(U1) == 0 and online(U2) == 1,
           (rc, online(U1), online(U2)))
     cb.close()
 finally:

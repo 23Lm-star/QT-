@@ -28,6 +28,7 @@ EXE = os.path.join(DIST, "Server.exe")
 SBX = os.path.join(DIST, "filesys")
 sys.path.insert(0, os.path.join(REPO, "project-docs", "evidence", "_harness"))
 import server_ctl
+from proto_shim import next_cid, code_of   # 时代适配共享原语
 
 def f32(s): return s.encode("utf-8")[:31].ljust(32, b"\0")
 def creds(name, pwd="123456"):
@@ -88,14 +89,16 @@ def check(sid, desc, cond, detail=""):
 # 注册 + 登录（带验证码）
 def login_conn(name):
     c = Conn()
-    r = c.ask(pdu(T_CAP))
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")))
     code = r[0][2].split(b"\0")[0]
-    c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)))
+    c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)))
     c.close()
     c = Conn()
-    r = c.ask(pdu(T_CAP)); code = r[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)))
-    ret = struct.unpack("<i", r[0][1][:4])[0]
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); code = r[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)))
+    ret = struct.unpack("<i", r[0][1][:4])[0]   # PROTO-CODE-001 起登录成功码为 0
     return c, ret
 
 # FK 安全清理：先删本测试用户全部逻辑条目，再删本测试涉及的两个内容对象
@@ -111,21 +114,29 @@ if not start_server():
 # 夹具：服务端用户根只在"首次注册"时创建；账号在多轮运行后已在 DB 中，故显式准备（同 entry_ops/fastupload）
 os.makedirs(os.path.join(SBX, A), exist_ok=True)
 ca, ret = login_conn(A)
-check("L0", "dedupuser 登录成功", ret == 1, f"ret={ret}")
-if ret != 1: sys.exit(2)
+check("L0", "dedupuser 登录成功", ret == 0, f"ret={ret}")   # PROTO-CODE-001 起成功码为 0
+if ret != 0: sys.exit(2)
 ca.ask(pdu(T_MKDIR, msg=f"./filesys/{A}".encode(), dat=f32("dd")))
 
 def upload(name, payload):
+    # 29/31 现行契约（批次一同型）：29 需有效 transfer id；32 同步恒 WRITE_FAILED、
+    # 转正异步补发——按条目落库轮询收口（≤5s）。
     r = ca.ask(pdu(T_UPINIT, msg=f"./filesys/{A}/dd".encode(),
-                   dat=f32(name) + struct.pack("<q", len(payload)) + struct.pack("<I", MAGIC)))
-    if not (r and r[0][1][0] != 0):
+                   dat=f32(name) + struct.pack("<q", len(payload)) + struct.pack("<I", MAGIC)
+                       + b"\0" * 4 + struct.pack("<Q", 1)))
+    if not (r and code_of(r[0]) == 0):
         return False
     for i in range(0, len(payload), 600):
         ch = payload[i:i + 600]
-        pkt = pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0"*32 + struct.pack("<I", MAGIC))
-        a = ca.ask(pkt)
-        if not a or a[0][0] != T_UPDATA_R or a[0][1][0] == 0: return False
-    return True
+        pkt = pdu(T_UPDATA, msg=ch, dat=struct.pack("<q", i) + b"\0"*32 + struct.pack("<I", MAGIC)
+                  + b"\0" * 4 + struct.pack("<Q", 1))
+        ca.ask(pkt)
+    for _ in range(50):
+        if sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{A}' "
+               f"AND display_name='{name}' AND status='active'") == "1":
+            return True
+        time.sleep(0.1)
+    return False
 
 payload = b"DEDUP-Payload-CONTENT-12345" * 40
 sha = hashlib.sha256(payload).hexdigest()
@@ -156,9 +167,9 @@ stat2 = sql(f"SELECT status FROM file_object WHERE sha256='{sha}'")
 check("A3-refcount-1", f"删一条目后 refcount=1", nref2 == "1", f"refcount={nref2}")
 check("A3-still-ready", "另一引用仍在，对象保持 ready", stat2 == "ready", f"status={stat2}")
 # 另一条目仍可下载
-r = ca.ask(pdu(T_DOWN, msg=f"./filesys/{A}/dd/b.txt".encode(), dat=f32("b.txt")))
-ok_down = r and r[0][1][0] != 0
-check("A3-other-downloadable", "未删条目 b.txt 仍可下载", ok_down, f"ret_byte={r[0][1][0] if r else 'NORESP'}")
+r = ca.ask(pdu(T_DOWN, msg=f"./filesys/{A}/dd/b.txt".encode(), dat=f32("b.txt") + b"\0" * 16 + struct.pack("<Q", 2)))
+ok_down = r and code_of(r[0]) == 0
+check("A3-other-downloadable", "未删条目 b.txt 仍可下载", ok_down, f"code={code_of(r[0]) if r else 'NORESP'}")
 objfile_after = sql(f"SELECT storage_path FROM file_object WHERE sha256='{sha}'")
 check("A3-no-physical-del", "对象未被删除且 storage_path 不变(D3)",
       objfile_after != "" and objfile_after == objfile_before, f"before={objfile_before} after={objfile_after}")

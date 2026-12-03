@@ -126,26 +126,36 @@ def exec_sql(sql, args=()):
         return cur.execute(sql, args)
 
 
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次登录/注册用唯一 32hex cid，
+    # 规避同 id 冷却期内的二次取码被拒；同时满足 clientId 的 32hex 规范（-3015）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
 def register(name):
     c = Conn()
-    code = c.ask(pdu(T_CAP), T_CAP_R)[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)), T_REG_R)
-    ok = struct.unpack("<?", r[0][1][:1])[0] if r else None
+    cid = next_cid()
+    code = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R)[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_REG_R)
+    ok = struct.unpack("<i", r[0][1][:4])[0] == 0 if r else None   # PROTO-CODE-001 标准码
     c.close()
     return ok
 
 
 def login(name):
     c = Conn()
-    code = c.ask(pdu(T_CAP), T_CAP_R)[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)), T_LOGIN_R)
+    cid = next_cid()
+    code = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")), T_CAP_R)[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)), T_LOGIN_R)
     ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99
     return c, ret
 
 
 def logoff(c, name):
     r = c.ask(pdu(T_LOGOFF, dat=creds(name)), T_LOGOFF_R)
-    return struct.unpack("<?", r[0][1][:1])[0] if r else None
+    return struct.unpack("<i", r[0][1][:4])[0] == 0 if r else None   # 标准码 0=成功
 
 
 def lv(name):
@@ -178,11 +188,11 @@ try:
     check("R2 注册账号成功", register(USER) is True)
 
     c1, ret1 = login(USER)
-    check("R3 首次登录成功且 login_version=1", ret1 == 1 and lv(USER) == 1, "ret=%s lv=%s" % (ret1, lv(USER)))
+    check("R3 首次登录成功且 login_version=1", ret1 == 0 and lv(USER) == 1, "ret=%s lv=%s" % (ret1, lv(USER)))
 
     c2, ret2 = login(USER)
     check("R4 第二设备登录成功且 login_version=2（登记表版本推到 2）",
-          ret2 == 1 and lv(USER) == 2, "ret=%s lv=%s" % (ret2, lv(USER)))
+          ret2 == 0 and lv(USER) == 2, "ret=%s lv=%s" % (ret2, lv(USER)))
 
     ok = logoff(c2, USER)
     check("R5 在第二连接注销成功且账号行被删除",
@@ -197,7 +207,7 @@ try:
 
     c3, ret3 = login(USER)
     check("R8 【核心】重新注册后首次登录成功（修复前被服务端立即切断，ret=-99）",
-          ret3 == 1, "ret=%s" % ret3)
+          ret3 == 0, "ret=%s" % ret3)
 
     time.sleep(0.5)
     r = c3.ask(pdu(T_FINDU, dat=f32("nobody_xxx")), T_FINDU_R)
@@ -208,7 +218,7 @@ try:
 
     c4, ret4 = login(USER)
     check("R11 第二次登录（新连接）成功且版本递增到 2（踢旧语义未被破坏）",
-          ret4 == 1 and lv(USER) == 2, "ret=%s lv=%s" % (ret4, lv(USER)))
+          ret4 == 0 and lv(USER) == 2, "ret=%s lv=%s" % (ret4, lv(USER)))
     time.sleep(0.6)
     r3 = c3.ask(pdu(T_FINDU, dat=f32("nobody_xxx")), T_FINDU_R)
     kicked = c3.eof or not any(p[0] == T_FINDU_R for p in r3)

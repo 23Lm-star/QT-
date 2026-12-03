@@ -151,29 +151,40 @@ class Conn:
             pass
 
 
-def cap_code(c):
-    r = c.ask(pdu(T_CAP), T_CAP_R)
+_CID = [0]
+def next_cid():
+    # AUTH-CONNECTION-001：验证码冷却按 clientId 键控——每次取码用唯一 32hex cid
+    # （REQ-TEST-BASELINE-001 批次一/三同型）。
+    _CID[0] = (_CID[0] + 1) & 0xF
+    return "%032x" % (int(time.time() * 1000) * 16 + _CID[0])
+
+
+def cap_code(c, cid=None):
+    dat = (cid.encode() if cid else b"").ljust(64, b"\0")
+    r = c.ask(pdu(T_CAP, dat=dat), T_CAP_R)
     return r[0][2].split(b'\0')[0] if r else b''
 
 
 def ensure_user(name):
     c = Conn(name)
-    code = cap_code(c)
+    cid = next_cid()
+    code = cap_code(c, cid)
     if code:
-        c.ask(pdu(T_REG, msg=code + b'\0',
+        c.ask(pdu(T_REG, msg=code + b'\0' + cid.encode(),
                   dat=f32(name) + hashlib.md5(PWD.encode()).hexdigest().encode()), T_REG_R)
     c.close()
 
 
 def login(name):
     c = Conn(name)
-    code = cap_code(c)
+    cid = next_cid()
+    code = cap_code(c, cid)
     if not code:
         raise RuntimeError('验证码获取失败，无法登录 ' + name)
-    r = c.ask(pdu(T_LOGIN, msg=code + b'\0',
+    r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid.encode(),
                   dat=f32(name) + hashlib.md5(PWD.encode()).hexdigest().encode()), T_LOGIN_R)
     ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99
-    if ret != 1:
+    if ret != 0:   # PROTO-CODE-001 起登录成功码为 0
         c.close()
         raise RuntimeError('登录失败 ' + name + ' ret=' + str(ret))
     return c
@@ -238,7 +249,7 @@ def main():
         if ack:
             t, dat, msg = ack[0]
             peer = dat[:32].split(b'\0')[0].decode()
-            ret = bool(dat[32])
+            ret = struct.unpack("<i", dat[32:36])[0] == 0
             a_time, a_text = read_msg_record(msg)
             check('M1b_16_fields_match',
                   peer == B and ret is True and a_text == text and a_time == stamp,
@@ -275,14 +286,14 @@ def main():
         got2 = cb.collect(T_CHAT, 1, 10)
         check('M7b_second_round_still_works',
               len(ack2) == 1 and len(got2) == 1
-              and bool(ack2[0][1][32]) and read_msg_record(got2[0][2])[1] == text2,
+              and struct.unpack('<i', ack2[0][1][32:36])[0] == 0 and read_msg_record(got2[0][2])[1] == text2,  # 标准码
               'ack=' + str(len(ack2)) + ' push=' + str(len(got2)))
 
         # ---- M4/M5：接收方离线（C 全程未登录） ----
         ca.send(pdu(T_CHAT, msg=chat_payload('ms16-offline-target', stamp),
                     dat=f32(A) + f32(C)))
         ack3 = ca.collect(T_CHAT_R, 1, 10)
-        offline_ok = (len(ack3) == 1 and bool(ack3[0][1][32])
+        offline_ok = (len(ack3) == 1 and struct.unpack('<i', ack3[0][1][32:36])[0] == 0  # 标准码
                       and ack3[0][1][:32].split(b'\0')[0].decode() == C)
         check('M4_offline_send_acked_stored', offline_ok,
               'ack=' + str([(p[0], p[1][:33]) for p in ack3]))

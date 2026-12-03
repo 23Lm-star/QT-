@@ -127,6 +127,7 @@ def open_tls():
     return Conn(ctx.wrap_socket(raw, server_hostname='tlsserver')), ctx
 
 
+_FC = [0]
 def full_flow(c):
     """取码→登录（账号不存在则注册后再取码登录）→拉好友；返回 (登录 ret, 12 应答原始帧字节)。
 
@@ -134,20 +135,24 @@ def full_flow(c):
     因此对已存在账号只登录一次；tlse 由首轮注册后长期存在。
     """
     dat = f32(USER) + hashlib.md5(PWD.encode()).hexdigest().encode()
-    r = c.ask(pdu(T_CAP), T_CAP_R)
+    _FC[0] += 1
+    cid = ("%02x" % (_FC[0] % 250 + 1) * 16).encode()   # 每次调用独立 hex cid，避开同 id 冷却   # 32hex 设备标识（AUTH-CONNECTION-001）
+    r = c.ask(pdu(T_CAP, dat=cid), T_CAP_R)
     code = r[0][2].split(b'\0')[0] if r else b''
-    r = c.ask(pdu(T_LOGIN, msg=code + b'\0', dat=dat), T_LOGIN_R)
-    ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99
-    if ret != 1:
-        # 账号不存在：等冷却后注册，再等冷却后登录
+    r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid, dat=dat), T_LOGIN_R)
+    ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99   # PROTO-CODE-001 起成功码为 0
+    if ret != 0:
+        # 账号不存在：等冷却后注册，再等冷却后登录（每次取码换独立 cid 避开冷却）
         time.sleep(1.2)
-        r = c.ask(pdu(T_CAP), T_CAP_R)
+        cid2 = ("%02x" % (_FC[0] % 250 + 1) * 16).encode()
+        r = c.ask(pdu(T_CAP, dat=cid2), T_CAP_R)
         code = r[0][2].split(b'\0')[0] if r else b''
-        c.ask(pdu(T_REG, msg=code + b'\0', dat=dat), T_REG_R)
+        c.ask(pdu(T_REG, msg=code + b'\0' + cid2, dat=dat), T_REG_R)
         time.sleep(1.2)
-        r = c.ask(pdu(T_CAP), T_CAP_R)
+        cid3 = ("%02x" % (_FC[0] % 250 + 1) * 16).encode()
+        r = c.ask(pdu(T_CAP, dat=cid3), T_CAP_R)
         code = r[0][2].split(b'\0')[0] if r else b''
-        r = c.ask(pdu(T_LOGIN, msg=code + b'\0', dat=dat), T_LOGIN_R)
+        r = c.ask(pdu(T_LOGIN, msg=code + b'\0' + cid3, dat=dat), T_LOGIN_R)
         ret = struct.unpack('<i', r[0][1][:4])[0] if r else -99
     c.send(pdu(T_FLUSHFRIEND))
     frames = c.collect(T_FLUSHFRIEND_R)

@@ -110,27 +110,40 @@ def check(sid, desc, cond, detail=""):
     print(f"[{'PASS' if cond else 'FAIL'}] {sid} {desc} :: {detail}")
 
 def login_conn(name):
+    from proto_shim import next_cid, code_of   # 时代适配共享原语（_harness 同目录）
     c = Conn()
-    r = c.ask(pdu(T_CAP)); code = r[0][2].split(b"\0")[0]
-    c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)))
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); code = r[0][2].split(b"\0")[0]
+    c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)))
     c.close()
     c = Conn()
-    r = c.ask(pdu(T_CAP)); code = r[0][2].split(b"\0")[0]
-    r = c.ask(pdu(T_LOGIN, msg=code + b"\0", dat=creds(name)))
-    ret = struct.unpack("<i", r[0][1][:4])[0]
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0"))); code = r[0][2].split(b"\0")[0]
+    r = c.ask(pdu(T_LOGIN, msg=code + b"\0" + cid.encode(), dat=creds(name)))
+    ret = struct.unpack("<i", r[0][1][:4])[0]   # PROTO-CODE-001 起登录成功码为 0
     return c, ret
 
 def upload(c, dirPath, name, payload, chunk=200):
+    # 29/31 现行契约（批次一同型）：29 需有效 transfer id；32 同步恒 WRITE_FAILED、
+    # 转正异步补发——按条目落库轮询收口（≤5s）。
+    from proto_shim import next_cid, code_of
     r = c.ask(pdu(T_UPINIT, msg=dirPath.encode(),
-                   dat=f32(name) + struct.pack("<q", len(payload)) + struct.pack("<I", MAGIC)))
-    if not (r and r[0][1][0] != 0):
+                   dat=f32(name) + struct.pack("<q", len(payload)) + struct.pack("<I", MAGIC)
+                       + b"\0" * 4 + struct.pack("<Q", 1)))
+    if not (r and code_of(r[0]) == 0):
         return False
     for i in range(0, len(payload), chunk):
         ch = payload[i:i + chunk]
-        a = c.ask(pdu(T_UPDATA, msg=ch,
-                      dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)))
-        if not a or a[0][0] != T_UPDATA_R or a[0][1][0] == 0: return False
-    return True
+        c.ask(pdu(T_UPDATA, msg=ch,
+                  dat=struct.pack("<q", i) + b"\0" * 32 + struct.pack("<I", MAGIC)
+                  + b"\0" * 4 + struct.pack("<Q", 1)))
+    owner = dirPath.split("/")[2]   # './filesys/<owner>[/子目录]' 取第 3 段
+    for _ in range(50):
+        if sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{owner}' "
+               f"AND display_name='{name}' AND status='active'") == "1":
+            return True
+        time.sleep(0.1)
+    return False
 
 def flush_names(c, dirPath):
     r = c.ask(pdu(T_FLUSH, msg=dirPath.encode()))
@@ -142,7 +155,9 @@ def flush_names(c, dirPath):
     return names
 
 def download_bytes(c, path, name, timeout=8):
-    got = c.ask(pdu(T_DOWN, msg=path.encode(), dat=f32(name)), n=1, t=4.0)
+    from proto_shim import code_of
+    got = c.ask(pdu(T_DOWN, msg=path.encode(), dat=f32(name) + b"\0" * 16 + struct.pack("<Q", 1)),
+                n=1, t=4.0)
     meta = None; data = b""
     for p in got:
         if p[0] == T_DOWN_R: meta = p
@@ -152,7 +167,7 @@ def download_bytes(c, path, name, timeout=8):
         for p in c.idle(0.5):
             if p[0] == T_DOWN_R and meta is None: meta = p
             elif p[0] == T_DDOWN: data += p[2]
-        if meta and meta[1][0] != 0 and len(data) == struct.unpack("<q", meta[1][1:9])[0]:
+        if meta and code_of(meta) == 0 and len(data) == struct.unpack("<q", meta[1][4:12])[0]:
             break
     return meta, data
 
@@ -174,7 +189,7 @@ check("TA1", "Server 树A 启动", start_server(SRV))
 for u in (X1, X2):
     os.makedirs(os.path.join(FS, u), exist_ok=True)
 ca, ret = login_conn(X1)
-check("TA2", f"{X1} 登录", ret == 1, f"ret={ret}")
+check("TA2", f"{X1} 登录", ret == 0, f"ret={ret}")  # PROTO-CODE-001 起成功码为 0
 check("TA3", "树A 上传 ct.bin 成功", upload(ca, f"./filesys/{X1}", "ct.bin", PC))
 check("TA4", "条目键 parent_path='/'（根，'/' 结尾规范）",
       sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{X1}' AND display_name='ct.bin' "
@@ -199,7 +214,7 @@ jr = subprocess.run(["cmd", "/c", "mklink", "/J", os.path.join(TREEB, "filesys")
 check("TB0", "树B junction filesys 建立", jr.returncode == 0 and os.path.isdir(os.path.join(TREEB, "filesys")), f"rc={jr.returncode}")
 check("TB1", "Server 树B 启动（cwd=树B）", start_server(TREEB))
 cb1, ret = login_conn(X1)
-check("TB2", f"{X1} 树B 登录", ret == 1, f"ret={ret}")
+check("TB2", f"{X1} 树B 登录", ret == 0, f"ret={ret}")
 check("TB3", "树B 同内容同名重复上传（初始化+分块 ack 正常）",
       upload(cb1, f"./filesys/{X1}", "ct.bin", PC))
 check("TB4", "跨树幂等：条目仍 1 行 parent_path='/'",
@@ -213,7 +228,7 @@ fl = flush_names(cb1, f"./filesys/{X1}")
 check("TB7", "树B flushfile 命中树A 建立的条目（逻辑键权威）", "ct.bin" in fl and "sub" in fl, f"names={fl}")
 meta, data = download_bytes(cb1, f"./filesys/{X1}/ct.bin", "ct.bin")
 check("TB8", "树B 下载树A 对象字节一致（storage_path 相对解析）",
-      meta and meta[1][0] != 0 and data == PC, f"bytes={len(data)}/{len(PC)}")
+      meta and struct.unpack("<i", meta[1][:4])[0] == 0 and data == PC, f"bytes={len(data)}/{len(PC)}")  # 标准码
 check("TB9", "树B 子目录条目仍 1 行 '/sub/'",
       sql(f"SELECT COUNT(*) FROM user_file WHERE owner_name='{X1}' AND display_name='s.bin' "
           f"AND parent_path='/sub/' AND status='active'") == "1")
@@ -230,7 +245,7 @@ fin = None; dl = time.time() + 5
 while time.time() < dl and fin is None:
     for p in cb2.idle(0.5):
         if p[0] == T_SHARE_FINISH: fin = p
-check("XT1", "树B 同意分享→完成", fin and fin[1][0] != 0, f"pkt={fin[:2] if fin else None}")
+check("XT1", "树B 同意分享→完成", fin and struct.unpack("<i", fin[1][:4])[0] == 0, f"pkt={fin[:2] if fin else None}")  # 标准码
 check("XT2", "接收者条目键 '/' 且引用同一对象",
       sql(f"SELECT COUNT(*) FROM user_file uf JOIN file_object fo ON fo.object_id=uf.object_id "
           f"WHERE uf.owner_name='{X2}' AND uf.display_name='ct.bin' AND uf.parent_path='/' "
@@ -238,7 +253,7 @@ check("XT2", "接收者条目键 '/' 且引用同一对象",
 check("XT3", "refcount=2", wait_sql(f"SELECT refcount FROM file_object WHERE sha256='{SH(PC)}'", "2"))
 meta2, data2 = download_bytes(cb2, f"./filesys/{X2}/ct.bin", "ct.bin")
 check("XT4", "接收者树B 下载字节一致（物理零复制）",
-      meta2 and meta2[1][0] != 0 and data2 == PC, f"bytes={len(data2)}/{len(PC)}")
+      meta2 and struct.unpack("<i", meta2[1][:4])[0] == 0 and data2 == PC, f"bytes={len(data2)}/{len(PC)}")  # 标准码
 cb1.close(); cb2.close()
 
 # ---------- 4. 存量"绝对机器路径"行：启动确定性转换 + 幂等重放 ----------

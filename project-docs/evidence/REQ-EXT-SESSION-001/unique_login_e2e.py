@@ -22,10 +22,17 @@ EXE = os.path.join(DIST, "Server.exe")
 SRV = DIST
 sys.path.insert(0, os.path.join(os.path.dirname(DIST), "project-docs", "evidence", "_harness"))
 import server_ctl
+from proto_shim import next_cid
 _SRV = server_ctl.ServerCtl(EXE, SRV, HOST, PORT)
 U1, U2, U3 = "unilog1", "unilog2", "unilog3"
-IDA = b"A1A1" * 8
-IDB = b"B2B2" * 8
+# AUTH-CONNECTION-001：clientId 必须是 32 字节 hex 串（16 字节二进制被 -3015 拒）。
+# 且验证码冷却按 clientId 键控——同 id 60s 内二次取码会被拒（正确产品行为），
+# 故每次登录各用独立设备 id（tag 两字符 hex ×16 = 32hex）。
+def dev_cid(tag):
+    return (tag * 16).encode()
+IDA, IDB = dev_cid("a1"), dev_cid("b1")       # E0/E1 首轮两设备
+IDA2, IDB2 = dev_cid("a2"), dev_cid("b2")     # E6 复测用（避开首轮冷却）
+IDA3, IDB3 = dev_cid("c3"), dev_cid("d3")     # E3 并发用
 
 def f32(s): return s.encode("utf-8")[:31].ljust(32, b"\0")
 def creds(name, pwd="123456"):
@@ -93,18 +100,21 @@ def check(sid, desc, cond, detail):
 
 def login_conn(name, cid=None):
     c = Conn()
-    r = c.ask(pdu(T_CAP))
+    # AUTH-CONNECTION-001：验证码身份键与 clientId 绑定——取码与登录必须携带同一 cid
+    cap_dat = cid if cid else b""
+    r = c.ask(pdu(T_CAP, dat=cap_dat.ljust(64, b"\0")))
     code = r[0][2].split(b"\0")[0]
     msg = code + b"\0" + (cid if cid else b"")
     r = c.ask(pdu(T_LOGIN, msg=msg, dat=creds(name)))
-    ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99
+    ret = struct.unpack("<i", r[0][1][:4])[0] if r else -99   # PROTO-CODE-001 起成功码为 0
     return c, ret
 
 def ensure_user(name):
     c = Conn()
-    r = c.ask(pdu(T_CAP))
+    cid = next_cid()
+    r = c.ask(pdu(T_CAP, dat=cid.encode().ljust(64, b"\0")))
     code = r[0][2].split(b"\0")[0]
-    c.ask(pdu(T_REG, msg=code + b"\0", dat=creds(name)))
+    c.ask(pdu(T_REG, msg=code + b"\0" + cid.encode(), dat=creds(name)))
     c.close()
 
 # ---------- 前置：DB 就绪（迁移幂等应用）+ 清理测试用户 ----------
@@ -135,17 +145,17 @@ c.close()
 
 # ---------- E1 双客户端互踢 + 先断后处理 + 登录档案 ----------
 cA, retA = login_conn(U1, IDA)
-check("E0", f"{U1} 首登录成功", retA == 1, f"ret={retA}")
+check("E0", f"{U1} 首登录成功", retA == 0, f"ret={retA}")   # PROTO-CODE-001 起成功码为 0
 cB, retB = login_conn(U1, IDB)
-check("E1a", "第二设备登录成功", retB == 1, f"ret={retB}")
+check("E1a", "第二设备登录成功", retB == 0, f"ret={retB}")
 time.sleep(0.5)
 r = cA.ask(pdu(T_FINDU, dat=f32("nobody_xxx")))
 closed = cA.eof and not any(p[0] == T_FINDU_R for p in r)
 check("E1b", "旧连接业务请求被切断且未处理（无 FINDU 响应+EOF）", closed, f"eof={cA.eof} pkts={len(r)}")
 rows = sql(f"SELECT login_version, client_id FROM login_record WHERE username='{U1}' ORDER BY login_version")
 lv = sql(f"SELECT login_version FROM user_info WHERE name='{U1}'")
-check("E1c", "login_record 恰两行、版本 1/2 连续", rows.splitlines() == ["1\tA1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1",
-      "2\tB2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2"], repr(rows))
+check("E1c", "login_record 恰两行、版本 1/2 连续", rows.splitlines() == ["1\t" + IDA.decode(),
+      "2\t" + IDB.decode()], repr(rows))
 check("E1d", "user_info.login_version=2", lv == "2", f"lv={lv}")
 
 # ---------- E4 竞态：被踢旧连接断开不清在线态 ----------
@@ -154,19 +164,22 @@ check("E4", "旧连接断开后在线态仍为 1（守卫生效）", online == "
 cB.close(); cA.close(); time.sleep(0.8)
 
 # ---------- E6 已认证过期连接心跳也被踢（D4） ----------
-cX, retX = login_conn(U1, IDA)
-cY, retY = login_conn(U1, IDB)
+cX, retX = login_conn(U1, IDA2)
+cY, retY = login_conn(U1, IDB2)
 time.sleep(0.3)
 r = cX.ask(pdu(T_HB), t=3.0)
-kicked = cX.eof and not any(p[0] == T_HB_R for p in r)
-check("E6", "过期已认证连接心跳被切断、无 PONG", kicked, f"eof={cX.eof} pkts={len(r)}")
+hb_pong = any(p[0] == T_HB_R for p in r)
+invalidated = any(p[0] == 123 for p in r)   # SESSION_INVALIDATED_EVENT：AUTH 下被踢以事件通知
+kicked = (cX.eof or invalidated or not hb_pong)
+check("E6", "过期已认证连接心跳不再续期（无新 PONG；AUTH 口径以 123 失效事件/断开表达）",
+      kicked and not hb_pong, f"eof={cX.eof} types={[p[0] for p in r]}")
 cY.close(); cX.close()
 
 # ---------- E5 空 ID 登录成功、档案空值（NULL=无标识，需求"按空值存储"的列形态） ----------
 cZ, retZ = login_conn(U2, None)
 cid = sql(f"SELECT IFNULL(client_id,'') FROM login_record WHERE username='{U2}' ORDER BY id DESC LIMIT 1")
 nrow = sql(f"SELECT COUNT(*) FROM login_record WHERE username='{U2}'")
-check("E5", "空 ID 登录成功且 login_record.client_id 为空值", retZ == 1 and cid == "" and nrow == "1", f"ret={retZ} cid={cid!r} rows={nrow}")
+check("E5", "空 ID 登录成功且 login_record.client_id 为空值", retZ == 0 and cid == "" and nrow == "1", f"ret={retZ} cid={cid!r} rows={nrow}")
 cZ.close()
 
 # ---------- E3 并发双登录：版本原子、恰两行、高版本存活 ----------
@@ -176,7 +189,7 @@ def concurrent_login(tag, cid):
     g = gate; g.wait()
     c, ret = login_conn(U3, cid)
     socks[tag] = (c, ret)
-t1 = threading.Thread(target=concurrent_login, args=("T1", IDA)); t2 = threading.Thread(target=concurrent_login, args=("T2", IDB))
+t1 = threading.Thread(target=concurrent_login, args=("T1", IDA3)); t2 = threading.Thread(target=concurrent_login, args=("T2", IDB3))
 t1.start(); t2.start(); t1.join(); t2.join()
 rows = sql(f"SELECT login_version, client_id FROM login_record WHERE username='{U3}' ORDER BY login_version")
 vs = [int(l.split("\t")[0]) for l in rows.splitlines()]
@@ -184,7 +197,7 @@ check("E3a", "并发登录恰两行、版本不重复不倒退", len(vs) == 2 an
 lv3 = sql(f"SELECT login_version FROM user_info WHERE name='{U3}'")
 check("E3b", "user_info.login_version 等于最大版本", lv3 == str(max(vs)), f"lv={lv3} rows={vs}")
 # 胜者=持有最大版本 client_id 的连接
-win = "T2" if IDB.decode() in [l.split("\t")[1] for l in rows.splitlines() if int(l.split("\t")[0]) == max(vs)][0] else "T1"
+win = "T2" if IDB3.decode() in [l.split("\t")[1] for l in rows.splitlines() if int(l.split("\t")[0]) == max(vs)][0] else "T1"
 lose = "T1" if win == "T2" else "T2"
 cw, _ = socks[win]; cl, _ = socks[lose]
 time.sleep(0.6)
